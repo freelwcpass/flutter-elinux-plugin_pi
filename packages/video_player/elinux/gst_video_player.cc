@@ -115,12 +115,20 @@ void SetConnectionSpeedKbps(GstElement* element, guint64 kbps) {
 //  - set_state(NULL) returned without the pipeline reaching NULL; the final
 //    unref then deactivated pads still owned by running streaming threads
 //    and blocked forever on a pad stream lock.
-// Neither can be undone from here, and keeping the half-dead pipeline is
-// unsafe (its streaming threads still call our probes and callbacks). So a
-// teardown that hangs or does not reach NULL aborts the process: the launcher
-// restarts SOATV within seconds (and keeps a core dump) instead of leaving
-// the box frozen with a dead remote.
+// The second case was seen again on 2026-12-04 (TCL, on 5 GHz Wi-Fi): the
+// demuxer's output task held a stream lock while blocked pushing into a full
+// queue, and the audio sink was blocked waiting for preroll. DestroyPipeline()
+// therefore never unrefs a pipeline that is not in NULL. It first unblocks
+// those threads with FLUSH_START and retries (RecoverPipelineToNull below), so
+// the app keeps running. Only if that also fails, or the teardown hangs for
+// kTeardownStallSecs, is the process aborted for the launcher to restart:
+// keeping a half-dead pipeline is unsafe, because its streaming threads still
+// call our probes and callbacks.
 constexpr int kTeardownStallSecs = 20;
+
+// How long each NULL attempt waits for the state change to finish. Bounded so
+// that every recovery step gets its turn well within kTeardownStallSecs.
+constexpr GstClockTime kNullWaitTimeout = 3 * GST_SECOND;
 
 class TeardownStallGuard {
  public:
@@ -161,8 +169,8 @@ bool SetPipelineNull(GstElement* pipeline, const char* attempt) {
   const GstStateChangeReturn set_ret =
       gst_element_set_state(pipeline, GST_STATE_NULL);
   GstState current = GST_STATE_VOID_PENDING;
-  const GstStateChangeReturn get_ret = gst_element_get_state(
-      pipeline, &current, NULL, GST_CLOCK_TIME_NONE);
+  const GstStateChangeReturn get_ret =
+      gst_element_get_state(pipeline, &current, NULL, kNullWaitTimeout);
   if (set_ret != GST_STATE_CHANGE_FAILURE &&
       get_ret != GST_STATE_CHANGE_FAILURE && current == GST_STATE_NULL) {
     return true;
@@ -172,6 +180,88 @@ bool SetPipelineNull(GstElement* pipeline, const char* attempt) {
             << ", get=" << gst_element_state_change_return_get_name(get_ret)
             << ", state=" << gst_element_state_get_name(current) << ")"
             << std::endl;
+  return false;
+}
+
+// Returns a ref to every object the iterator yields, then frees it. Callers
+// act on the objects afterwards, without the bin lock the iterator holds
+// while stepping (gst_iterator_foreach would call back under that lock).
+std::vector<GstObject*> CollectObjects(GstIterator* it) {
+  std::vector<GstObject*> objects;
+  GValue item = G_VALUE_INIT;
+  bool done = false;
+  while (!done) {
+    switch (gst_iterator_next(it, &item)) {
+      case GST_ITERATOR_OK:
+        objects.push_back(GST_OBJECT(g_value_dup_object(&item)));
+        g_value_reset(&item);
+        break;
+      case GST_ITERATOR_RESYNC:
+        for (GstObject* object : objects) gst_object_unref(object);
+        objects.clear();
+        gst_iterator_resync(it);
+        break;
+      default:  // DONE or ERROR
+        done = true;
+        break;
+    }
+  }
+  if (G_IS_VALUE(&item)) g_value_unset(&item);
+  gst_iterator_free(it);
+  return objects;
+}
+
+// Sends FLUSH_START into every sink pad in the pipeline. This wakes streaming
+// threads that a NULL transition cannot reach while they are blocked: a sink
+// waiting for preroll, a queue or multiqueue push waiting for space. Their
+// tasks then return FLUSHING and release their pad stream locks. FLUSH_START
+// is not serialized, so sending it does not need those locks. No FLUSH_STOP
+// follows: the pipeline is only going to NULL. Returns the pads flushed.
+int FlushAllSinkPads(GstElement* pipeline) {
+  int flushed = 0;
+  for (GstObject* element :
+       CollectObjects(gst_bin_iterate_recurse(GST_BIN(pipeline)))) {
+    for (GstObject* pad :
+         CollectObjects(gst_element_iterate_sink_pads(GST_ELEMENT(element)))) {
+      gst_pad_send_event(GST_PAD(pad), gst_event_new_flush_start());
+      gst_object_unref(pad);
+      ++flushed;
+    }
+    gst_object_unref(element);
+  }
+  return flushed;
+}
+
+// Sets every element in the pipeline, including those inside nested bins, to
+// NULL on its own, so one element that fails its state change no longer stops
+// the bin from shutting down the others.
+void SetEveryElementNull(GstElement* pipeline) {
+  for (GstObject* element :
+       CollectObjects(gst_bin_iterate_recurse(GST_BIN(pipeline)))) {
+    gst_element_set_state(GST_ELEMENT(element), GST_STATE_NULL);
+    gst_object_unref(element);
+  }
+}
+
+// Brings a pipeline whose NULL transition did not complete to NULL without
+// restarting the app. Returns true once the pipeline is NULL.
+bool RecoverPipelineToNull(GstElement* pipeline) {
+  const int flushed = FlushAllSinkPads(pipeline);
+  std::cerr << "TEARDOWN: sent FLUSH_START to " << flushed
+            << " sink pads to unblock streaming threads" << std::endl;
+  if (SetPipelineNull(pipeline, "after flush")) {
+    std::cerr << "TEARDOWN-RECOVERED: pipeline reached NULL after flush"
+              << std::endl;
+    return true;
+  }
+
+  SetEveryElementNull(pipeline);
+  if (SetPipelineNull(pipeline, "after per-element NULL")) {
+    std::cerr << "TEARDOWN-RECOVERED: pipeline reached NULL after setting "
+                 "each element to NULL"
+              << std::endl;
+    return true;
+  }
   return false;
 }
 }  // namespace
@@ -2412,12 +2502,12 @@ void GstVideoPlayer::DestroyPipeline() {
 
   if (gst_.pipeline) {
     if (!SetPipelineNull(gst_.pipeline, "first") &&
-        !SetPipelineNull(gst_.pipeline, "retry")) {
+        !RecoverPipelineToNull(gst_.pipeline)) {
       // Unreffing a pipeline whose streaming threads still run deadlocks on
       // a pad stream lock, and keeping it lets those threads call into this
-      // object after it is gone. Restart instead.
-      std::cerr << "TEARDOWN-FAILED: pipeline did not reach NULL; aborting "
-                   "so the launcher restarts SOATV"
+      // object after it is gone. Last resort: restart.
+      std::cerr << "TEARDOWN-FAILED: pipeline did not reach NULL even after "
+                   "flushing; aborting so the launcher restarts SOATV"
                 << std::endl;
       std::abort();
     }
