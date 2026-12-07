@@ -16,7 +16,7 @@ import 'messages.g.dart';
 @immutable
 class ELinuxPlaybackDiagnostics {
   const ELinuxPlaybackDiagnostics({
-    required this.textureId,
+    required this.sessionId,
     required this.bufferAheadSeconds,
     required this.bufferIsEstimate,
     required this.decodedFrames,
@@ -24,7 +24,7 @@ class ELinuxPlaybackDiagnostics {
     required this.isPlaying,
   });
 
-  final int textureId;
+  final String sessionId;
   final double? bufferAheadSeconds;
   final bool bufferIsEstimate;
   final int decodedFrames;
@@ -43,6 +43,7 @@ class ELinuxVideoPlayer extends VideoPlayerPlatform {
   static const List<String> _defaultSupportedVideoCodecs = <String>['h264'];
   static ELinuxVideoPlayer? _instance;
   List<String> _supportedVideoCodecs = _defaultSupportedVideoCodecs;
+  final Map<int, String> _diagnosticsSessionIds = <int, String>{};
 
   /// Registers this class as the default instance of [PathProviderPlatform].
   static void registerWith() {
@@ -64,12 +65,13 @@ class ELinuxVideoPlayer extends VideoPlayerPlatform {
     );
   }
 
-  /// Emits native playback-health updates for [textureId].
-  static Stream<ELinuxPlaybackDiagnostics> playbackDiagnosticsFor(
-    int textureId,
+  /// Emits native playback-health updates for a `diagnostics_id` carried in
+  /// the source URI's `soatv:` fragment.
+  static Stream<ELinuxPlaybackDiagnostics> playbackDiagnosticsForSession(
+    String sessionId,
   ) =>
       _playbackDiagnosticsController.stream
-          .where((event) => event.textureId == textureId);
+          .where((event) => event.sessionId == sessionId);
 
   @override
   Future<void> init() {
@@ -78,6 +80,7 @@ class ELinuxVideoPlayer extends VideoPlayerPlatform {
 
   @override
   Future<void> dispose(int textureId) {
+    _diagnosticsSessionIds.remove(textureId);
     return _api.dispose(TextureMessage(textureId: textureId));
   }
 
@@ -116,7 +119,24 @@ class ELinuxVideoPlayer extends VideoPlayerPlatform {
     );
 
     final TextureMessage response = await _api.create(message);
+    final sessionId = _diagnosticsSessionId(dataSource.uri);
+    if (sessionId != null) {
+      _diagnosticsSessionIds[response.textureId] = sessionId;
+    }
     return response.textureId;
+  }
+
+  String? _diagnosticsSessionId(String? source) {
+    final fragment = Uri.tryParse(source ?? '')?.fragment ?? '';
+    if (!fragment.startsWith('soatv:')) return null;
+    for (final pair in fragment.substring('soatv:'.length).split('&')) {
+      final separator = pair.indexOf('=');
+      if (separator <= 0) continue;
+      if (pair.substring(0, separator) == 'diagnostics_id') {
+        return pair.substring(separator + 1);
+      }
+    }
+    return null;
   }
 
   @override
@@ -204,7 +224,7 @@ class ELinuxVideoPlayer extends VideoPlayerPlatform {
           final bufferAhead = map['bufferAheadSeconds'];
           _playbackDiagnosticsController.add(
             ELinuxPlaybackDiagnostics(
-              textureId: textureId,
+              sessionId: _diagnosticsSessionIds[textureId] ?? '',
               bufferAheadSeconds:
                   bufferAhead is num ? bufferAhead.toDouble() : null,
               bufferIsEstimate: map['bufferIsEstimate'] as bool? ?? false,
