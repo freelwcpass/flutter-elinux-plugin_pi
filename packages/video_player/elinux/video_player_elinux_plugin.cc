@@ -783,6 +783,34 @@ void VideoPlayerPlugin::HandleCreateMethodCall(
             instance->event_sink->Success(event);
           }
         },
+        // OnNotifyPlaybackDiagnostics
+        [texture_id, host = this](double buffer_ahead_seconds,
+                                  bool buffer_is_estimate,
+                                  int64_t decoded_frames,
+                                  int64_t no_frame_for_ms,
+                                  bool is_playing) {
+          auto instance = host->FindPlayer(texture_id);
+          if (!instance) return;
+          std::lock_guard<std::mutex> guard(instance->error_delivery_mutex);
+          if (!instance->event_sink) return;
+          flutter::EncodableMap encodables = {
+              {flutter::EncodableValue("event"),
+               flutter::EncodableValue("playbackDiagnostics")},
+              {flutter::EncodableValue("bufferAheadSeconds"),
+               buffer_ahead_seconds >= 0.0
+                   ? flutter::EncodableValue(buffer_ahead_seconds)
+                   : flutter::EncodableValue()},
+              {flutter::EncodableValue("bufferIsEstimate"),
+               flutter::EncodableValue(buffer_is_estimate)},
+              {flutter::EncodableValue("decodedFrames"),
+               flutter::EncodableValue(decoded_frames)},
+              {flutter::EncodableValue("noFrameForMs"),
+               flutter::EncodableValue(no_frame_for_ms)},
+              {flutter::EncodableValue("isPlaying"),
+               flutter::EncodableValue(is_playing)}};
+          flutter::EncodableValue event(encodables);
+          instance->event_sink->Success(event);
+        },
         // OnNotifyBufferingEnd
         [texture_id, host = this]() {
           auto instance = host->FindPlayer(texture_id);

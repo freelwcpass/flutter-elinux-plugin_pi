@@ -2605,6 +2605,10 @@ void GstVideoPlayer::LogPlaybackHealth(
                                                             last_frame_time)
           .count();
 
+  stream_handler_->OnNotifyPlaybackDiagnostics(
+      buffer_health_secs, used_estimate, static_cast<int64_t>(frames),
+      no_frame_ms, state == GST_STATE_PLAYING);
+
   std::cout << "HEALTH: state=" << gst_element_state_get_name(state)
             << " Current Position: ";
   if (has_position) {

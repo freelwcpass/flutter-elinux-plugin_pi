@@ -5,15 +5,40 @@
 
 import 'dart:async';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:video_player_platform_interface/video_player_platform_interface.dart';
 
 import 'messages.g.dart';
 
+/// Native eLinux playback-health values for an optional diagnostics display.
+@immutable
+class ELinuxPlaybackDiagnostics {
+  const ELinuxPlaybackDiagnostics({
+    required this.textureId,
+    required this.bufferAheadSeconds,
+    required this.bufferIsEstimate,
+    required this.decodedFrames,
+    required this.noFrameForMs,
+    required this.isPlaying,
+  });
+
+  final int textureId;
+  final double? bufferAheadSeconds;
+  final bool bufferIsEstimate;
+  final int decodedFrames;
+  final int noFrameForMs;
+  final bool isPlaying;
+}
+
 /// An eLinux implementation of [VideoPlayerPlatform] that uses the
 /// Pigeon-generated [VideoPlayerApi].
 class ELinuxVideoPlayer extends VideoPlayerPlatform {
+  static final StreamController<ELinuxPlaybackDiagnostics>
+      _playbackDiagnosticsController =
+      StreamController<ELinuxPlaybackDiagnostics>.broadcast();
+
   final ELinuxVideoPlayerApi _api = ELinuxVideoPlayerApi();
   static const List<String> _defaultSupportedVideoCodecs = <String>['h264'];
   static ELinuxVideoPlayer? _instance;
@@ -38,6 +63,13 @@ class ELinuxVideoPlayer extends VideoPlayerPlatform {
       normalized.isEmpty ? _defaultSupportedVideoCodecs : normalized,
     );
   }
+
+  /// Emits native playback-health updates for [textureId].
+  static Stream<ELinuxPlaybackDiagnostics> playbackDiagnosticsFor(
+    int textureId,
+  ) =>
+      _playbackDiagnosticsController.stream
+          .where((event) => event.textureId == textureId);
 
   @override
   Future<void> init() {
@@ -168,6 +200,20 @@ class ELinuxVideoPlayer extends VideoPlayerPlatform {
           return VideoEvent(eventType: VideoEventType.bufferingStart);
         case 'bufferingEnd':
           return VideoEvent(eventType: VideoEventType.bufferingEnd);
+        case 'playbackDiagnostics':
+          final bufferAhead = map['bufferAheadSeconds'];
+          _playbackDiagnosticsController.add(
+            ELinuxPlaybackDiagnostics(
+              textureId: textureId,
+              bufferAheadSeconds:
+                  bufferAhead is num ? bufferAhead.toDouble() : null,
+              bufferIsEstimate: map['bufferIsEstimate'] as bool? ?? false,
+              decodedFrames: (map['decodedFrames'] as num?)?.toInt() ?? 0,
+              noFrameForMs: (map['noFrameForMs'] as num?)?.toInt() ?? 0,
+              isPlaying: map['isPlaying'] as bool? ?? false,
+            ),
+          );
+          return VideoEvent(eventType: VideoEventType.unknown);
         case 'isPlayingStateUpdate':
           return VideoEvent(
             eventType: VideoEventType.isPlayingStateUpdate,
