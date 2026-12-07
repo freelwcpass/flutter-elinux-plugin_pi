@@ -5,6 +5,7 @@
 #ifndef PACKAGES_VIDEO_PLAYER_VIDEO_PLAYER_ELINUX_VIDEO_PLAYER_STREAM_HANDLER_H_
 #define PACKAGES_VIDEO_PLAYER_VIDEO_PLAYER_ELINUX_VIDEO_PLAYER_STREAM_HANDLER_H_
 
+#include <cstdint>
 #include <string>
 
 class VideoPlayerStreamHandler {
@@ -41,6 +42,17 @@ class VideoPlayerStreamHandler {
     OnNotifyBufferingUpdateInternal(percent);
   }
 
+  // Publishes playback-health values for optional diagnostics UIs.
+  void OnNotifyPlaybackDiagnostics(double buffer_ahead_seconds,
+                                   bool buffer_is_estimate,
+                                   int64_t decoded_frames,
+                                   int64_t no_frame_for_ms,
+                                   bool is_playing) {
+    OnNotifyPlaybackDiagnosticsInternal(buffer_ahead_seconds,
+                                        buffer_is_estimate, decoded_frames,
+                                        no_frame_for_ms, is_playing);
+  }
+
   // Notifies the end of buffering.
   void OnNotifyBufferingEnd() { OnNotifyBufferingEndInternal(); }
 
@@ -52,6 +64,11 @@ class VideoPlayerStreamHandler {
   virtual void OnNotifyErrorInternal(const std::string& message) = 0;
   virtual void OnNotifyBufferingStartInternal() = 0;
   virtual void OnNotifyBufferingUpdateInternal(int percent) = 0;
+  virtual void OnNotifyPlaybackDiagnosticsInternal(double buffer_ahead_seconds,
+                                                    bool buffer_is_estimate,
+                                                    int64_t decoded_frames,
+                                                    int64_t no_frame_for_ms,
+                                                    bool is_playing) = 0;
   virtual void OnNotifyBufferingEndInternal() = 0;
 };
 
