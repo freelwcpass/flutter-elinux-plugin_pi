@@ -342,6 +342,16 @@ constexpr int kPinnedMaxVideoHeight = 720;
 // frame-arrival deadline instead of waiting on queue state.
 constexpr int kFirstFrameStartupTimeoutSecs = 10;
 
+// Live underrun hold (see underrun_hold_active_ in the header). Resume once
+// hlsdemux2 has refilled to this share of its 60 s high watermark (~6 s), or
+// once this many new media segments have downloaded since the pause, whichever
+// comes first. If the stream has not refilled within the wait limit, fall back
+// to the existing frozen-playback rebuild. Device log 2026-12-08 13:30:40
+// showed a 14 s origin gap; 20 s covers that while bounding the worst case.
+constexpr int kUnderrunResumePercent = 10;
+constexpr uint64_t kUnderrunResumeSegments = 2;
+constexpr int kUnderrunMaxHoldSecs = 20;
+
 // Poll interval for the preroll wait. Fast enough to feel responsive on a good
 // link; slow enough not to spam gst_query_new_buffering().
 constexpr int kPrerollPollMs = 500;
@@ -809,6 +819,18 @@ GstVideoPlayer::GstVideoPlayer(
                 << "' (expected on or off)" << std::endl;
     }
   }
+  if (const char* hold_env = std::getenv("SOATV_UNDERRUN_PAUSE")) {
+    const std::string value = hold_env;
+    if (value == "off" || value == "0") {
+      underrun_hold_enabled_ = false;
+    } else if (value != "on" && value != "1") {
+      std::cerr << "UNDERRUN: ignoring unknown SOATV_UNDERRUN_PAUSE value '"
+                << value << "' (expected on or off)" << std::endl;
+    }
+  }
+  std::cout << "UNDERRUN: live underrun hold "
+            << (underrun_hold_enabled_ ? "enabled" : "disabled")
+            << " (SOATV_UNDERRUN_PAUSE)" << std::endl;
   if (!abr_switching_enabled_) {
     std::cout << "ABR: switching OFF — rendition pinned at "
               << kPinnedConnSpeedKbps << "kbps / max " << kPinnedMaxVideoWidth
@@ -1171,6 +1193,16 @@ bool GstVideoPlayer::Play() {
     return false;
   }
   play_state_requested_.store(true);
+  if (underrun_hold_active_.load()) {
+    // The pipeline is paused on purpose while a starved live stream refills;
+    // forcing PLAYING now would restart the clock with nothing to play. The
+    // watchdog resumes it once enough video has arrived.
+    std::cout << "Play: underrun hold active — pipeline resumes when the "
+                 "stream refills"
+              << std::endl;
+    stream_handler_->OnNotifyPlaying(true);
+    return true;
+  }
   if (gst_element_set_state(gst_.pipeline, GST_STATE_PLAYING) ==
       GST_STATE_CHANGE_FAILURE) {
     std::cerr << "Failed to change the state to PLAYING" << std::endl;
@@ -1213,6 +1245,9 @@ bool GstVideoPlayer::Stop() {
     return false;
   }
   play_state_requested_.store(false);
+  // The watchdog sees playback is no longer requested and ends the hold
+  // without resuming.
+  underrun_hold_active_.store(false);
   if (gst_element_set_state(gst_.pipeline, GST_STATE_READY) ==
       GST_STATE_CHANGE_FAILURE) {
     std::cerr << "Failed to change the state to READY" << std::endl;
@@ -2802,6 +2837,82 @@ bool GstVideoPlayer::TryFlushRecovery() {
   return true;
 }
 
+bool GstVideoPlayer::ShouldStartUnderrunHold(GstState state,
+                                             int buffering_percent,
+                                             bool has_reached_playing) const {
+  if (!underrun_hold_enabled_ || !is_live_ || !adaptive_demux2_.load()) {
+    return false;
+  }
+  if (!has_reached_playing || state != GST_STATE_PLAYING ||
+      !play_state_requested_.load() || buffering_percent != 0) {
+    return false;
+  }
+  // Only a fresh "queues empty" transition counts. After a resume the stored
+  // percent may still read 0 (e.g. the hold resumed on downloaded segments
+  // before hlsdemux2 posted a new percent); re-holding on that stale value
+  // would pause again on every tick.
+  const int64_t empty_ticks = buffering_empty_ticks_.load();
+  return empty_ticks > 0 && empty_ticks > last_underrun_hold_end_ticks_;
+}
+
+bool GstVideoPlayer::StartUnderrunHold(
+    std::chrono::steady_clock::time_point now) {
+  if (!gst_.pipeline) return false;
+  ++underrun_hold_count_;
+  std::cout << "UNDERRUN: hlsdemux2 queues empty — pausing live pipeline "
+               "until the stream refills (hold #"
+            << underrun_hold_count_ << ", resume at "
+            << kUnderrunResumePercent << "% or " << kUnderrunResumeSegments
+            << " new segments, give up after " << kUnderrunMaxHoldSecs << "s)"
+            << std::endl;
+  // PLAYING -> PAUSED is asynchronous: sinks still holding a buffer preroll
+  // immediately, starved ones complete it when data arrives. Either way the
+  // clock stops now, so nothing that arrives during the gap is judged late.
+  if (gst_element_set_state(gst_.pipeline, GST_STATE_PAUSED) ==
+      GST_STATE_CHANGE_FAILURE) {
+    std::cerr << "UNDERRUN: failed to enter PAUSED — leaving pipeline playing"
+              << std::endl;
+    last_underrun_hold_end_ticks_ = now.time_since_epoch().count();
+    return false;
+  }
+  underrun_hold_started_ = now;
+  underrun_hold_segments_at_start_ =
+      demux2_segments_completed_.load(std::memory_order_relaxed);
+  underrun_hold_active_.store(true);
+  // Tell Dart the live stream is buffering (not paused), so the app shows a
+  // buffering state and never sees an unsolicited pause to auto-resume.
+  stream_handler_->OnNotifyBufferingStart();
+  return true;
+}
+
+void GstVideoPlayer::EndUnderrunHold(std::chrono::steady_clock::time_point now,
+                                     const char* reason, bool resume_playing) {
+  underrun_hold_active_.store(false);
+  last_underrun_hold_end_ticks_ = now.time_since_epoch().count();
+  const auto held_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                           now - underrun_hold_started_)
+                           .count();
+  bool resumed = false;
+  if (resume_playing && gst_.pipeline) {
+    resumed = gst_element_set_state(gst_.pipeline, GST_STATE_PLAYING) !=
+              GST_STATE_CHANGE_FAILURE;
+    if (!resumed) {
+      std::cerr << "UNDERRUN: failed to re-enter PLAYING — the frozen-playback "
+                   "watchdog will rebuild if frames do not resume"
+                << std::endl;
+    }
+  }
+  std::cout << "UNDERRUN: hold #" << underrun_hold_count_ << " ended after "
+            << held_ms << "ms reason=" << reason
+            << " resumed=" << (resumed ? "true" : "false")
+            << " buffer_percent=" << last_buffering_percent_.load()
+            << std::endl;
+  // Only a real resume ends the buffering state for Dart. On a refill timeout
+  // the error that follows drives recovery, and soatv treats bufferingEnd as
+  // proof of a productive stream (it resets its reconnect budget).
+  if (resumed) stream_handler_->OnNotifyBufferingEnd();
+}
+
 void GstVideoPlayer::StartWatchdog() {
   if (watchdog_running_.exchange(true)) return;  // already running
   {
@@ -2890,6 +3001,58 @@ void GstVideoPlayer::StartWatchdog() {
       GstState state = GST_STATE_VOID_PENDING;
       gst_element_get_state(gst_.pipeline, &state, nullptr, 0);
       uint64_t frames = frames_handed_off_.load(std::memory_order_relaxed);
+
+      // --- Live underrun hold: runs before the frozen/wedged checks, which
+      // must not count a deliberate pause as a stall. ---
+      if (underrun_hold_active_.load()) {
+        const auto held_secs = std::chrono::duration_cast<std::chrono::seconds>(
+                                   now - underrun_hold_started_)
+                                   .count();
+        const uint64_t new_segments =
+            demux2_segments_completed_.load(std::memory_order_relaxed) -
+            underrun_hold_segments_at_start_;
+        if (!play_state_requested_.load()) {
+          EndUnderrunHold(now, "playback-no-longer-requested",
+                          /*resume_playing=*/false);
+        } else if (pct >= kUnderrunResumePercent ||
+                   new_segments >= kUnderrunResumeSegments) {
+          EndUnderrunHold(now,
+                          pct >= kUnderrunResumePercent ? "buffer-refilled"
+                                                        : "new-segments",
+                          /*resume_playing=*/true);
+        } else if (held_secs >= kUnderrunMaxHoldSecs) {
+          std::string msg =
+              "Playback frozen: live stream did not refill within " +
+              std::to_string(held_secs) + "s of an underrun";
+          std::cout << "WATCHDOG: " << msg << " — notifying Flutter to re-init"
+                    << std::endl;
+          EndUnderrunHold(now, "refill-timeout", /*resume_playing=*/false);
+          DumpKernelFreezeDiagnostic();
+          watchdog_running_.store(false);
+          // Same unconditional emit as the frozen-playback branch below.
+          last_error_ = msg;
+          stream_handler_->OnNotifyError(msg);
+          error_notified_.store(true);
+          abr_running_.store(false);
+          abr_cv_.notify_all();
+          break;
+        }
+        // Holding or just resumed: either way the stall clock restarts here,
+        // so the frozen check measures only time spent actually playing.
+        last_seen_frames = frames;
+        last_frame_advance_time = now;
+        LogPlaybackHealth(state, frames, now, last_frame_advance_time);
+        continue;
+      }
+      if (ShouldStartUnderrunHold(state, pct, has_reached_playing)) {
+        if (StartUnderrunHold(now)) {
+          last_seen_frames = frames;
+          last_frame_advance_time = now;
+          LogPlaybackHealth(state, frames, now, last_frame_advance_time);
+          continue;
+        }
+      }
+
       if (state != GST_STATE_PLAYING) {
         // Re-baseline the frame-arrival counter unless we've previously
         // reached PLAYING AND playback is currently requested. This is
@@ -3547,6 +3710,7 @@ void GstVideoPlayer::PollAdaptiveDemuxBandwidth() {
   const auto bps = static_cast<guint64>(bandwidth_bps);
   if (bps == 0 || bps == last_demux2_bandwidth_bps_) return;
   last_demux2_bandwidth_bps_ = bps;
+  demux2_segments_completed_.fetch_add(1, std::memory_order_relaxed);
 
   std::lock_guard<std::mutex> lock(abr_mutex_);
   abr_samples_.push_back(bandwidth_bps);
@@ -4129,8 +4293,16 @@ GstBusSyncReply GstVideoPlayer::HandleGstMessage(GstBus* bus,
       gint percent;
       gst_message_parse_buffering(message, &percent);
 
-      if (percent != self->last_buffering_percent_.load()) {
+      const int previous_percent = self->last_buffering_percent_.load();
+      if (percent != previous_percent) {
         self->last_buffering_percent_.store(percent);
+        // hlsdemux2 runs with low-watermark-time=0, so it stays at 100% while
+        // it holds any data and drops to 0% only when its queues run dry.
+        // That transition is the live underrun hold's trigger.
+        if (percent == 0 && previous_percent > 0) {
+          self->buffering_empty_ticks_.store(
+              std::chrono::steady_clock::now().time_since_epoch().count());
+        }
 
         // Reset watchdog stall timer on any percent change (= buffer progress).
         {
