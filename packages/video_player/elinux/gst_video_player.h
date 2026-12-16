@@ -175,6 +175,14 @@ class GstVideoPlayer {
   // false on device 2026-08-03, likely because live HLS pipelines don't
   // accept seek events in their default configuration.
   bool TryFlushRecovery();
+  // Live underrun hold. When hlsdemux2 reports its queues empty during live
+  // playback, pause the pipeline so the clock stops while it refills, then
+  // resume from the same frame. Called from the watchdog thread only.
+  bool ShouldStartUnderrunHold(GstState state, int buffering_percent,
+                               bool has_reached_playing) const;
+  bool StartUnderrunHold(std::chrono::steady_clock::time_point now);
+  void EndUnderrunHold(std::chrono::steady_clock::time_point now,
+                       const char* reason, bool resume_playing);
   // Append a bus-message summary to bus_msg_ring_. Called from
   // HandleGstMessage on every message. Trims to the last 20 entries.
   void PushBusMsgRing(const std::string& type, const std::string& src_name,
@@ -386,6 +394,32 @@ class GstVideoPlayer {
   // Last time we did a stuck-recovery flush. Guards against firing again too
   // quickly if the first flush didn't take. Set by the watchdog thread.
   std::chrono::steady_clock::time_point last_flush_recovery_time_;
+
+  // --- Live underrun hold ---
+  // A live pipeline left PLAYING through a starvation gap keeps its clock
+  // running, so video that arrives afterwards is already late and is dropped:
+  // playback never resumes and the watchdog has to rebuild the player (device
+  // log 2026-12-08: 51 such freezes in 4 h, each replaying ~1 min of video).
+  // Pausing at the moment hlsdemux2 reports empty stops the clock instead.
+  // SOATV_UNDERRUN_PAUSE=off disables the hold for the whole process.
+  bool underrun_hold_enabled_ = true;
+  // True from the moment the hold pauses the pipeline until it resumes or is
+  // abandoned. Read by Play() on the platform thread.
+  std::atomic<bool> underrun_hold_active_{false};
+  // Steady-clock ticks of the latest transition of the buffering percent to 0
+  // from a positive value: hlsdemux2's "queues are empty" signal. Written by
+  // the bus handler, read by the watchdog thread.
+  std::atomic<int64_t> buffering_empty_ticks_{0};
+  // Watchdog thread only.
+  std::chrono::steady_clock::time_point underrun_hold_started_;
+  int64_t last_underrun_hold_end_ticks_ = 0;
+  uint64_t underrun_hold_segments_at_start_ = 0;
+  int underrun_hold_count_ = 0;
+  // Media segments hlsdemux2 has finished downloading, counted from changes in
+  // its current-bandwidth property. Lets the hold resume even if hlsdemux2
+  // posts no buffering messages while the pipeline is paused.
+  std::atomic<uint64_t> demux2_segments_completed_{0};
+
   std::mutex watchdog_mutex_;
   std::condition_variable watchdog_cv_;
 
