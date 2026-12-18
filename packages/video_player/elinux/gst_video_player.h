@@ -415,6 +415,8 @@ class GstVideoPlayer {
   int64_t last_underrun_hold_end_ticks_ = 0;
   uint64_t underrun_hold_segments_at_start_ = 0;
   int underrun_hold_count_ = 0;
+  // Escalation level for back-to-back holds (see kUnderrunMinHoldMsByLevel).
+  int underrun_hold_level_ = 0;
   // Media segments hlsdemux2 has finished downloading, counted from changes in
   // its current-bandwidth property. Lets the hold resume even if hlsdemux2
   // posts no buffering messages while the pipeline is paused.

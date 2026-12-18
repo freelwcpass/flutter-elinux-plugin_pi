@@ -510,6 +510,22 @@ constexpr int kUnderrunResumePercent = 10;
 constexpr uint64_t kUnderrunResumeSegments = 2;
 constexpr int kUnderrunMaxHoldSecs = 20;
 
+// Back-to-back holds escalate: a hold starting within kUnderrunRepeatWindowSecs
+// of the previous one raises the level, which adds a minimum hold time before
+// the resume conditions count (and allows a longer wait). Device log
+// 2026-12-16 20:33-20:36 showed 48 holds in 3.5 min on a link delivering a
+// quarter of the lowest rung's bitrate: hlsdemux2 reported 10-18% at resume
+// yet ran dry again within 0.2-1 s, so its percent alone cannot gate a resume
+// there. Longer, rarer waits beat a slideshow. kUnderrunRelaxSecs of playback
+// without a hold drops back to level 0.
+constexpr int kUnderrunRepeatWindowSecs = 20;
+constexpr int kUnderrunRelaxSecs = 60;
+constexpr int kUnderrunMaxLevel = 3;
+constexpr int kUnderrunMinHoldMsByLevel[kUnderrunMaxLevel + 1] = {0, 4000, 8000,
+                                                                  15000};
+constexpr int kUnderrunMaxHoldSecsByLevel[kUnderrunMaxLevel + 1] = {
+    kUnderrunMaxHoldSecs, 30, 40, 45};
+
 // Poll interval for the preroll wait. Fast enough to feel responsive on a good
 // link; slow enough not to spam gst_query_new_buffering().
 constexpr int kPrerollPollMs = 500;
@@ -3038,11 +3054,27 @@ bool GstVideoPlayer::StartUnderrunHold(
     std::chrono::steady_clock::time_point now) {
   if (!gst_.pipeline) return false;
   ++underrun_hold_count_;
+  if (last_underrun_hold_end_ticks_ > 0) {
+    const auto last_end = std::chrono::steady_clock::time_point(
+        std::chrono::steady_clock::duration(last_underrun_hold_end_ticks_));
+    const auto played_secs =
+        std::chrono::duration_cast<std::chrono::seconds>(now - last_end)
+            .count();
+    if (played_secs < kUnderrunRepeatWindowSecs) {
+      underrun_hold_level_ =
+          std::min(underrun_hold_level_ + 1, kUnderrunMaxLevel);
+    } else if (played_secs >= kUnderrunRelaxSecs) {
+      underrun_hold_level_ = 0;
+    }
+  }
   std::cout << "UNDERRUN: hlsdemux2 queues empty — pausing live pipeline "
                "until the stream refills (hold #"
-            << underrun_hold_count_ << ", resume at "
+            << underrun_hold_count_ << " level=" << underrun_hold_level_
+            << ", resume after at least "
+            << kUnderrunMinHoldMsByLevel[underrun_hold_level_] << "ms once "
             << kUnderrunResumePercent << "% or " << kUnderrunResumeSegments
-            << " new segments, give up after " << kUnderrunMaxHoldSecs << "s)"
+            << " new segments, give up after "
+            << kUnderrunMaxHoldSecsByLevel[underrun_hold_level_] << "s)"
             << std::endl;
   // PLAYING -> PAUSED is asynchronous: sinks still holding a buffer preroll
   // immediately, starved ones complete it when data arrives. Either way the
@@ -3190,16 +3222,24 @@ void GstVideoPlayer::StartWatchdog() {
         const uint64_t new_segments =
             demux2_segments_completed_.load(std::memory_order_relaxed) -
             underrun_hold_segments_at_start_;
+        const auto held_ms =
+            std::chrono::duration_cast<std::chrono::milliseconds>(
+                now - underrun_hold_started_)
+                .count();
+        const bool min_hold_served =
+            held_ms >= kUnderrunMinHoldMsByLevel[underrun_hold_level_];
         if (!play_state_requested_.load()) {
           EndUnderrunHold(now, "playback-no-longer-requested",
                           /*resume_playing=*/false);
-        } else if (pct >= kUnderrunResumePercent ||
-                   new_segments >= kUnderrunResumeSegments) {
+        } else if (min_hold_served &&
+                   (pct >= kUnderrunResumePercent ||
+                    new_segments >= kUnderrunResumeSegments)) {
           EndUnderrunHold(now,
                           pct >= kUnderrunResumePercent ? "buffer-refilled"
                                                         : "new-segments",
                           /*resume_playing=*/true);
-        } else if (held_secs >= kUnderrunMaxHoldSecs) {
+        } else if (held_secs >=
+                   kUnderrunMaxHoldSecsByLevel[underrun_hold_level_]) {
           std::string msg =
               "Playback frozen: live stream did not refill within " +
               std::to_string(held_secs) + "s of an underrun";
